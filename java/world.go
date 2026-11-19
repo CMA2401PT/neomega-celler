@@ -237,11 +237,15 @@ func (w *World) Scan(dim Dimension, kind RegionKind, fn func(celler.ChunkPos) er
 	return nil
 }
 
-// ReadChunkEntities 读取一个柱子的实体记录。没有记录时返回 nil。
 func (w *World) ReadChunkEntities(dim Dimension, pos celler.ChunkPos) ([]nbt.Compound, error) {
+	// 读取一个柱子的实体，旧版从地形区块的 Level.Entities 取得。
 	record, err := w.ReadRaw(dim, Entities, pos)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		// 1.17 之前实体与地形共用记录；独立实体记录存在时以它为准。
+		record, err = w.ReadRaw(dim, Terrain, pos)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -253,13 +257,21 @@ func (w *World) ReadChunkEntities(dim Dimension, pos celler.ChunkPos) ([]nbt.Com
 	return DecodeEntities(data)
 }
 
-// DecodeEntities 解码一条独立的 Java 实体 NBT，供并行任务处理已读取的原始记录。
 func DecodeEntities(data []byte) ([]nbt.Compound, error) {
-	document, err := nbt.DecodeDocument(data, nbt.EncodingBigEndian)
+	// 从独立实体 NBT 或旧版地形 NBT 提取实体，供并行任务处理原始记录。
+	chunk, err := DecodeChunk(data)
 	if err != nil {
 		return nil, err
 	}
-	entities, ok := nbt.Compounds(document.Value["Entities"])
+	layout, err := chunk.layout()
+	if err != nil {
+		return nil, err
+	}
+	value, exists := layout.data["Entities"]
+	if !exists {
+		return nil, nil
+	}
+	entities, ok := nbt.Compounds(value)
 	if !ok {
 		return nil, fmt.Errorf("Entities must be a compound list")
 	}

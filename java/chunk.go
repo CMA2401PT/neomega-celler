@@ -20,6 +20,37 @@ import (
 // with SetSection; other fields remain available in NBT with their native types.
 type Chunk struct{ NBT nbt.Document }
 
+type chunkLayout struct {
+	// 字段布局取自原文档，编辑旧存档时仍写回 Level，避免混入新版字段。
+	data             nbt.Compound
+	sectionsKey      string
+	blockEntitiesKey string
+	legacy           bool
+	dense            bool
+}
+
+func (c *Chunk) layout() (chunkLayout, error) {
+	// 20w17a（2529）开始每个索引独占一个 long 内的位段；Level 包裹直到 1.18 才移除。
+	if raw, exists := c.NBT.Value["Level"]; exists {
+		level, ok := raw.(nbt.Compound)
+		if !ok {
+			return chunkLayout{}, fmt.Errorf("Java chunk Level must be a compound")
+		}
+		version, _ := c.NBT.Value["DataVersion"].(int32)
+		return chunkLayout{
+			data:             level,
+			sectionsKey:      "Sections",
+			blockEntitiesKey: "TileEntities",
+			legacy:           true,
+			dense:            version < 2529,
+		}, nil
+	}
+	if _, exists := c.NBT.Value["Sections"]; exists {
+		return chunkLayout{}, fmt.Errorf("unsupported Java section layout: Sections without Level")
+	}
+	return chunkLayout{data: c.NBT.Value, sectionsKey: "sections", blockEntitiesKey: "block_entities"}, nil
+}
+
 func DecodeChunk(data []byte) (*Chunk, error) {
 	doc, err := nbt.DecodeDocument(data, nbt.EncodingBigEndian)
 	if err != nil {
@@ -37,8 +68,12 @@ func NewChunk(pos celler.ChunkPos, dataVersion int32) *Chunk {
 	}}}
 }
 func (c *Chunk) Position() (celler.ChunkPos, error) {
-	x, xOK := c.NBT.Value["xPos"].(int32)
-	z, zOK := c.NBT.Value["zPos"].(int32)
+	layout, err := c.layout()
+	if err != nil {
+		return celler.ChunkPos{}, err
+	}
+	x, xOK := layout.data["xPos"].(int32)
+	z, zOK := layout.data["zPos"].(int32)
 	if !xOK || !zOK {
 		return celler.ChunkPos{}, fmt.Errorf("chunk requires Int xPos and zPos")
 	}
@@ -59,13 +94,17 @@ type BlockEntityIssue struct {
 
 func (c *Chunk) BlockEntities() ([]BlockEntity, []BlockEntityIssue, error) {
 	// 列表损坏与单项坐标损坏分开返回，便于消费者保留可用的实体。
-	value, exists := c.NBT.Value["block_entities"]
+	layout, err := c.layout()
+	if err != nil {
+		return nil, nil, err
+	}
+	value, exists := layout.data[layout.blockEntitiesKey]
 	if !exists {
 		return nil, nil, nil
 	}
 	values, ok := nbt.Compounds(value)
 	if !ok {
-		return nil, nil, fmt.Errorf("block_entities must be a compound list (%T)", value)
+		return nil, nil, fmt.Errorf("%s must be a compound list (%T)", layout.blockEntitiesKey, value)
 	}
 	if len(values) == 0 {
 		return nil, nil, nil
@@ -107,26 +146,25 @@ type Section struct {
 	modernPalette bool
 }
 
-func (c *Chunk) sectionList() ([]nbt.Compound, error) {
-	if _, ok := c.NBT.Value["Level"]; ok {
-		return nil, fmt.Errorf("unsupported Java section layout: Level")
-	}
-	if _, ok := c.NBT.Value["Sections"]; ok {
-		return nil, fmt.Errorf("unsupported Java section layout: Sections")
-	}
-	value, exists := c.NBT.Value["sections"]
+func (layout chunkLayout) sections() ([]nbt.Compound, error) {
+	// 缺少列表表示尚无 section；已有但格式错误的列表不能当成空区块。
+	value, exists := layout.data[layout.sectionsKey]
 	if !exists {
 		return nil, nil
 	}
 	sections, ok := nbt.Compounds(value)
 	if !ok {
-		return nil, fmt.Errorf("sections must be a compound list")
+		return nil, fmt.Errorf("%s must be a compound list", layout.sectionsKey)
 	}
 	return sections, nil
 }
 
 func (c *Chunk) Section(y int32) (*Section, error) {
-	sections, err := c.sectionList()
+	layout, err := c.layout()
+	if err != nil {
+		return nil, err
+	}
+	sections, err := layout.sections()
 	if err != nil {
 		return nil, err
 	}
@@ -136,13 +174,21 @@ func (c *Chunk) Section(y int32) (*Section, error) {
 			return nil, fmt.Errorf("section requires Byte Y")
 		}
 		if int32(sy) == y {
-			return decodeSection(value)
+			section, err := decodeSection(value, layout)
+			if err != nil {
+				return nil, fmt.Errorf("Java section Y=%d: %w", y, err)
+			}
+			return section, nil
 		}
 	}
 	return nil, fs.ErrNotExist
 }
 func (c *Chunk) SectionYs() ([]int32, error) {
-	sections, err := c.sectionList()
+	layout, err := c.layout()
+	if err != nil {
+		return nil, err
+	}
+	sections, err := layout.sections()
 	if err != nil {
 		return nil, err
 	}
@@ -157,11 +203,15 @@ func (c *Chunk) SectionYs() ([]int32, error) {
 	return ys, nil
 }
 func (c *Chunk) SetSection(section *Section) error {
-	value, err := section.encode()
+	layout, err := c.layout()
 	if err != nil {
 		return err
 	}
-	sections, err := c.sectionList()
+	value, err := section.encode(layout)
+	if err != nil {
+		return err
+	}
+	sections, err := layout.sections()
 	if err != nil {
 		return err
 	}
@@ -169,15 +219,19 @@ func (c *Chunk) SetSection(section *Section) error {
 	for i, s := range next {
 		if y, ok := s["Y"].(int8); ok && int32(y) == section.Y {
 			next[i] = value
-			c.NBT.Value["sections"] = next
+			layout.data[layout.sectionsKey] = next
 			return nil
 		}
 	}
-	c.NBT.Value["sections"] = append(next, value)
+	layout.data[layout.sectionsKey] = append(next, value)
 	return nil
 }
 func (c *Chunk) DeleteSection(y int32) error {
-	sections, err := c.sectionList()
+	layout, err := c.layout()
+	if err != nil {
+		return err
+	}
+	sections, err := layout.sections()
 	if err != nil {
 		return err
 	}
@@ -191,24 +245,40 @@ func (c *Chunk) DeleteSection(y int32) error {
 			next = append(next, s)
 		}
 	}
-	c.NBT.Value["sections"] = next
+	layout.data[layout.sectionsKey] = next
 	return nil
 }
 
-func decodeSection(value nbt.Compound) (*Section, error) {
+func decodeSection(value nbt.Compound, layout chunkLayout) (*Section, error) {
 	// 将存档调色板还原成完整方块状态，同时保留原条目供未修改状态写回。
 	y, ok := value["Y"].(int8)
 	if !ok {
 		return nil, fmt.Errorf("section requires Byte Y")
 	}
 	s := &Section{Y: int32(y), NBT: maps.Clone(value)}
-	if raw, exists := value["block_states"]; exists {
-		states, ok := raw.(nbt.Compound)
-		if !ok {
-			return nil, fmt.Errorf("block_states must be a compound")
+	for _, key := range []string{"Blocks", "Data", "Add"} {
+		if _, exists := value[key]; exists {
+			return nil, fmt.Errorf("不支持 Java 1.13 之前的数字 ID 方块格式（%s）；请先用 Minecraft 升级存档", key)
 		}
-		entries, ok := nbt.Compounds(states["palette"])
-		if names, compact := states["palette"].([]string); compact {
+	}
+	states, paletteKey, dataKey := value, "Palette", "BlockStates"
+	_, hasPalette := value[paletteKey]
+	_, hasData := value[dataKey]
+	hasBlocks := hasPalette || hasData
+	if !layout.legacy {
+		paletteKey, dataKey = "palette", "data"
+		if raw, exists := value["block_states"]; exists {
+			var ok bool
+			states, ok = raw.(nbt.Compound)
+			if !ok {
+				return nil, fmt.Errorf("block_states must be a compound")
+			}
+			hasBlocks = true
+		}
+	}
+	if hasBlocks {
+		entries, ok := nbt.Compounds(states[paletteKey])
+		if names, compact := states[paletteKey].([]string); compact {
 			entries = make([]nbt.Compound, len(names))
 			for i, name := range names {
 				// NBT 混合列表用空键 compound 包装字符串，统一保留这种磁盘形状。
@@ -267,7 +337,7 @@ func decodeSection(value nbt.Compound) (*Section, error) {
 			}
 			palette[i] = block
 		}
-		indices, err := unpack(states, len(entries), 4096, 4)
+		indices, err := unpack(states[dataKey], len(entries), 4096, 4, layout.dense)
 		if err != nil {
 			return nil, err
 		}
@@ -289,7 +359,7 @@ func decodeSection(value nbt.Compound) (*Section, error) {
 		if !ok || len(palette) == 0 || len(palette) > 64 {
 			return nil, fmt.Errorf("invalid biome palette")
 		}
-		indices, err := unpack(biomes, len(palette), 64, 1)
+		indices, err := unpack(biomes["data"], len(palette), 64, 1, false)
 		if err != nil {
 			return nil, err
 		}
@@ -301,7 +371,7 @@ func decodeSection(value nbt.Compound) (*Section, error) {
 	return s, nil
 }
 
-func (s *Section) encode() (nbt.Compound, error) {
+func (s *Section) encode(layout chunkLayout) (nbt.Compound, error) {
 	// 将编辑后的层写回原 NBT，沿用来源调色板的字段命名和未改动条目。
 	if s.Y < -128 || s.Y > 127 {
 		return nil, fmt.Errorf("section Y outside Byte range: %d", s.Y)
@@ -312,7 +382,12 @@ func (s *Section) encode() (nbt.Compound, error) {
 	}
 	value["Y"] = int8(s.Y)
 	if s.Blocks == nil {
-		delete(value, "block_states")
+		if layout.legacy {
+			delete(value, "Palette")
+			delete(value, "BlockStates")
+		} else {
+			delete(value, "block_states")
+		}
 	} else {
 		palette := s.Blocks.GetUsedPalette()
 		entries := make([]nbt.Compound, len(palette))
@@ -337,12 +412,16 @@ func (s *Section) encode() (nbt.Compound, error) {
 				entries[i][propertiesKey] = props
 			}
 		}
-		states, _ := value["block_states"].(nbt.Compound)
-		states = maps.Clone(states)
-		if states == nil {
-			states = nbt.Compound{}
+		states, paletteKey, dataKey := value, "Palette", "BlockStates"
+		if !layout.legacy {
+			states, _ = value["block_states"].(nbt.Compound)
+			states = maps.Clone(states)
+			if states == nil {
+				states = nbt.Compound{}
+			}
+			paletteKey, dataKey = "palette", "data"
 		}
-		states["palette"] = entries
+		states[paletteKey] = entries
 		// 全部仍为字符串时保留紧凑列表；混合条目已经是合法的 compound 列表。
 		if s.modernPalette {
 			names := make([]string, 0, len(entries))
@@ -354,17 +433,26 @@ func (s *Section) encode() (nbt.Compound, error) {
 				names = append(names, name)
 			}
 			if len(names) == len(entries) {
-				states["palette"] = names
+				states[paletteKey] = names
 			}
 		}
 		indices := make([]int, 4096)
 		for i := range indices {
 			indices[i] = s.Blocks.GetIndex(layer_storage.At(i&15, i>>8, i>>4&15))
 		}
-		if err := pack(states, indices, len(palette), 4); err != nil {
+		words, err := pack(indices, len(palette), 4, layout.dense)
+		if err != nil {
 			return nil, err
 		}
-		value["block_states"] = states
+		// 旧版单一调色板仍写满 4096 个索引；现代单一调色板才省略 data。
+		if len(palette) == 1 && !layout.legacy {
+			delete(states, dataKey)
+		} else {
+			states[dataKey] = nbt.Array(words)
+		}
+		if !layout.legacy {
+			value["block_states"] = states
+		}
 	}
 	if s.Biomes == nil {
 		delete(value, "biomes")
@@ -387,8 +475,14 @@ func (s *Section) encode() (nbt.Compound, error) {
 			biomes = nbt.Compound{}
 		}
 		biomes["palette"] = palette
-		if err := pack(biomes, indices, len(palette), 1); err != nil {
+		words, err := pack(indices, len(palette), 1, false)
+		if err != nil {
 			return nil, err
+		}
+		if len(palette) == 1 {
+			delete(biomes, "data")
+		} else {
+			biomes["data"] = nbt.Array(words)
 		}
 		value["biomes"] = biomes
 	}
@@ -396,43 +490,63 @@ func (s *Section) encode() (nbt.Compound, error) {
 }
 
 // Modern Java palettes pack whole indexes into 64-bit words, leaving padding.
-func unpack(value nbt.Compound, paletteSize, count, minBits int) ([]int, error) {
+func unpack(data any, paletteSize, count, minBits int, dense bool) ([]int, error) {
+	// 连续位流的索引可能横跨两个 long；补齐格式则跳过每个 long 的尾部空位。
 	out := make([]int, count)
 	if paletteSize == 1 {
 		return out, nil
 	}
 	width := max(minBits, bits.Len(uint(paletteSize-1)))
 	perWord := 64 / width
-	words, ok := nbt.ArrayValues[int64](value["data"])
-	if !ok || len(words) != (count+perWord-1)/perWord {
+	wordCount := (count + perWord - 1) / perWord
+	if dense {
+		wordCount = (count*width + 63) / 64
+	}
+	words, ok := nbt.ArrayValues[int64](data)
+	if !ok || len(words) != wordCount {
 		return nil, fmt.Errorf("invalid palette data length")
 	}
 	mask := uint64(1<<width) - 1
 	for i := range out {
-		out[i] = int(uint64(words[i/perWord]) >> ((i % perWord) * width) & mask)
+		word, shift := i/perWord, (i%perWord)*width
+		if dense {
+			word, shift = i*width/64, i*width%64
+		}
+		value := uint64(words[word]) >> shift
+		if dense && shift+width > 64 {
+			value |= uint64(words[word+1]) << (64 - shift)
+		}
+		out[i] = int(value & mask)
 		if out[i] >= paletteSize {
 			return nil, fmt.Errorf("palette index out of range at %d", i)
 		}
 	}
 	return out, nil
 }
-func pack(value nbt.Compound, indices []int, paletteSize, minBits int) error {
+func pack(indices []int, paletteSize, minBits int, dense bool) ([]int64, error) {
+	// 按目标区块的打包规则写回，旧版编辑不能悄悄换成新版位布局。
 	if paletteSize < 1 {
-		return fmt.Errorf("empty palette")
+		return nil, fmt.Errorf("empty palette")
 	}
 	width := max(minBits, bits.Len(uint(paletteSize-1)))
 	perWord := 64 / width
-	words := make([]int64, (len(indices)+perWord-1)/perWord)
+	wordCount := (len(indices) + perWord - 1) / perWord
+	if dense {
+		wordCount = (len(indices)*width + 63) / 64
+	}
+	words := make([]int64, wordCount)
 	for i, index := range indices {
 		if index < 0 || index >= paletteSize {
-			return fmt.Errorf("palette index out of range at %d", i)
+			return nil, fmt.Errorf("palette index out of range at %d", i)
 		}
-		words[i/perWord] |= int64(uint64(index) << ((i % perWord) * width))
+		word, shift := i/perWord, (i%perWord)*width
+		if dense {
+			word, shift = i*width/64, i*width%64
+		}
+		words[word] |= int64(uint64(index) << shift)
+		if dense && shift+width > 64 {
+			words[word+1] |= int64(uint64(index) >> (64 - shift))
+		}
 	}
-	if paletteSize == 1 {
-		delete(value, "data")
-	} else {
-		value["data"] = nbt.Array(words)
-	}
-	return nil
+	return words, nil
 }

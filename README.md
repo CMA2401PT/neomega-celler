@@ -100,6 +100,8 @@ return world.WriteChunk(chunk, &opt.WriteOptions{Sync: true})
 
 `ReadChunk` 返回完整的 `Chunk.NBT`。`Section(y)` 解码方块与生物群系；修改后调用 `SetSection`。它会更新该 section 的已解释字段，并保留其他 NBT。方块实体和其他区块数据仍在 `Chunk.NBT.Value` 中，使用原生字段名称与类型访问。
 
+为了直接编辑旧存档，读取器同时识别 `Level.Sections` 中的 `Palette/BlockStates` 和现代 `sections.block_states`。旧版的 `Position` 从 `Level` 读取坐标，`BlockEntities` 从 `Level.TileEntities` 提取方块实体。`SetSection` 和 `DeleteSection` 沿用原文档的布局；旧版 `Biomes` 和其他未解释的字段保留在 NBT 中。
+
 ```go
 chunk, err := world.ReadChunk(java.Overworld, position)
 if err != nil {
@@ -123,7 +125,9 @@ return world.Commit()
 
 `ReadRaw` 和 `WriteRaw` 访问带时间戳的压缩记录，适合保留现有压缩数据，或在计算任务中提前完成压缩。`region.Compress` 可并行调用，内部复用独占的 zlib 工作区，每次返回的记录独立持有压缩字节。`DecodeChunk` 与 `DecodeEntities` 可在计算任务内解码已经读取并解压的地形及实体 NBT。`Scan` 枚举实际存在的槽位。`ReadLevel` 和 `WriteLevel` 处理 gzip 压缩的 `level.dat`。
 
-`NewChunk` 只初始化坐标、格式版本和 section 列表。创建完整区块时，由调用者提供目标存档需要的生成状态等字段。
+普通实体在较新存档中有独立记录，旧存档则放在地形区块的 `Level.Entities`。`ReadChunkEntities` 优先读取独立记录，缺失时读取地形中的实体。`DecodeEntities` 接受这两种原始 NBT，保持实体内容不变。
+
+`NewChunk` 只初始化现代布局的坐标、格式版本和 section 列表，供创建现代 Java 区块。创建完整区块时，由调用者提供目标存档需要的生成状态等字段。
 
 ## Java 存档放入 PackFS
 
@@ -159,7 +163,9 @@ schem、schematic、litematic、nbt 和 mcstructure 保存有限体积，没有�
 
 Bedrock 方块编解码支持 persistent subchunk 版本 1、8、9，以及带 `name`、`states`、`version` 的 palette 条目。区块记录层可以保留原始字节，具体内容在请求解码时检查。
 
-Java section 编辑支持现代 `sections` / `block_states` / `biomes` 结构及 64 位整数内不跨字打包的 palette。Region 层读取 gzip、zlib、未压缩及 Java LZ4Block 压缩记录；普通写入采用 zlib，大记录使用 `.mcc` 外置文件。原始记录接口可以保留已有压缩内容。
+Java section 编辑支持 1.13 起的命名调色板和现代 `sections` / `block_states` / `biomes` 结构。旧版 `BlockStates` 按区块根部的 `DataVersion` 选择打包规则：小于 2529 时采用可跨越 long 的连续位流，从 2529（20w17a）起索引不跨 long，剩余位留空。写回沿用同一规则，旧版单一调色板仍写出完整索引数组。切换规则见 [Minecraft 20w17a 的存储格式说明](https://www.minecraft.net/en-us/article/minecraft-snapshot-20w17a)。1.13 之前的 `Blocks` / `Data` / `Add` 数字 ID 格式在读取 section 时明确报错，需先用 Minecraft 升级存档。
+
+Region 层读取 gzip、zlib、未压缩及 Java LZ4Block 压缩记录；普通写入采用 zlib，大记录使用 `.mcc` 外置文件。原始记录接口可以保留已有压缩内容。
 
 不存在的区块或 section 返回 `fs.ErrNotExist`。全空气是一个正常的数据值。损坏记录与不支持的编码返回错误，不通过默认方块掩盖问题。NBT 文档编辑保留根名和标签类型；重新编码 Go map 后，Compound 字段顺序可能变化。
 
