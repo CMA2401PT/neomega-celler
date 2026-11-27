@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"neomega-blocks/blockconv"
 	"os"
 	"path"
 	"slices"
@@ -37,7 +38,9 @@ const (
 )
 
 type Options struct {
-	ReadOnly bool
+	// LegacyJavaBlockCvt 用于补齐现代 Java 调色板省略的属性；nil 表示按文件原样读取。
+	LegacyJavaBlockCvt blockconv.Schema
+	ReadOnly           bool
 	// MaxOpenRegions bounds file handles and cached headers. Zero selects 16.
 	MaxOpenRegions int
 }
@@ -166,7 +169,7 @@ func (w *World) ReadChunk(dim Dimension, pos celler.ChunkPos) (*Chunk, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, err := DecodeChunk(data)
+	c, err := DecodeChunk(data, w.options.LegacyJavaBlockCvt)
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +262,7 @@ func (w *World) ReadChunkEntities(dim Dimension, pos celler.ChunkPos) ([]nbt.Com
 
 func DecodeEntities(data []byte) ([]nbt.Compound, error) {
 	// 从独立实体 NBT 或旧版地形 NBT 提取实体，供并行任务处理原始记录。
-	chunk, err := DecodeChunk(data)
+	chunk, err := DecodeChunk(data, nil)
 	if err != nil {
 		return nil, err
 	}

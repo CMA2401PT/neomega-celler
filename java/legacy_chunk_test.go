@@ -70,7 +70,7 @@ func TestJavaPalettePackingVersions(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				chunk, err := DecodeChunk(raw)
+				chunk, err := DecodeChunk(raw, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -109,7 +109,7 @@ func TestJavaPalettePackingVersions(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				back, err := DecodeChunk(encoded)
+				back, err := DecodeChunk(encoded, nil)
 				if err != nil {
 					t.Fatal(err)
 				}

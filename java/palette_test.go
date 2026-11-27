@@ -1,6 +1,7 @@
 package java
 
 import (
+	"neomega-blocks/blockconv"
 	"reflect"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 
 func TestModernPaletteReadAndWrite(t *testing.T) {
 	// 从真实 NBT 编解码边界验证紧凑列表、混合列表和现代字段，并保留未修改条目。
+	legacyJavaBlockCvt := blockconv.Schema{"minecraft:grass_block": {"snowy": {Default: `"false"`}}}
 	for _, test := range []struct {
 		name    string
 		palette any
@@ -54,7 +56,7 @@ func TestModernPaletteReadAndWrite(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			chunk, err := DecodeChunk(data)
+			chunk, err := DecodeChunk(data, legacyJavaBlockCvt)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -83,7 +85,7 @@ func TestModernPaletteReadAndWrite(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			back, err := DecodeChunk(encoded)
+			back, err := DecodeChunk(encoded, legacyJavaBlockCvt)
 			if err != nil {
 				t.Fatal(err)
 			}

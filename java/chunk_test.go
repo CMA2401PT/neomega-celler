@@ -34,7 +34,7 @@ func TestSectionEditPreservesNativeNBT(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := DecodeChunk(data)
+	c, err := DecodeChunk(data, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestSectionEditPreservesNativeNBT(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	back, err := DecodeChunk(encoded)
+	back, err := DecodeChunk(encoded, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

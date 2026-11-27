@@ -10,15 +10,18 @@ import (
 
 	"celler"
 	"celler/layer_storage"
+	"neomega-blocks/blockconv"
 	"neomega-blocks/ir"
-	java_blocks "neomega-blocks/presets/java/v1"
 	encoder_go "neomega-nbt/encoder-go-object"
 	nbt "neomega-nbt/presets/v1"
 )
 
 // Chunk retains the complete root document. Section edits are applied explicitly
 // with SetSection; other fields remain available in NBT with their native types.
-type Chunk struct{ NBT nbt.Document }
+type Chunk struct {
+	NBT                nbt.Document
+	LegacyJavaBlockCvt blockconv.Schema
+}
 
 type chunkLayout struct {
 	// 字段布局取自原文档，编辑旧存档时仍写回 Level，避免混入新版字段。
@@ -51,12 +54,12 @@ func (c *Chunk) layout() (chunkLayout, error) {
 	return chunkLayout{data: c.NBT.Value, sectionsKey: "sections", blockEntitiesKey: "block_entities"}, nil
 }
 
-func DecodeChunk(data []byte) (*Chunk, error) {
+func DecodeChunk(data []byte, legacyJavaBlockCvt blockconv.Schema) (*Chunk, error) {
 	doc, err := nbt.DecodeDocument(data, nbt.EncodingBigEndian)
 	if err != nil {
 		return nil, err
 	}
-	return &Chunk{NBT: doc}, nil
+	return &Chunk{NBT: doc, LegacyJavaBlockCvt: legacyJavaBlockCvt}, nil
 }
 func (c *Chunk) Encode() ([]byte, error) { return nbt.EncodeDocument(c.NBT, nbt.EncodingBigEndian) }
 
@@ -142,7 +145,7 @@ type Section struct {
 	NBT     nbt.Compound
 	entries []nbt.Compound
 	states  []ir.IRBlock
-	// 现代条目省略的属性来自 Java 预置默认值；写回仍使用 id/properties。
+	// 现代条目省略的属性来自调用方提供的 Java 属性域；写回仍使用 id/properties。
 	modernPalette bool
 }
 
@@ -174,7 +177,7 @@ func (c *Chunk) Section(y int32) (*Section, error) {
 			return nil, fmt.Errorf("section requires Byte Y")
 		}
 		if int32(sy) == y {
-			section, err := decodeSection(value, layout)
+			section, err := decodeSection(value, layout, c.LegacyJavaBlockCvt)
 			if err != nil {
 				return nil, fmt.Errorf("Java section Y=%d: %w", y, err)
 			}
@@ -249,7 +252,7 @@ func (c *Chunk) DeleteSection(y int32) error {
 	return nil
 }
 
-func decodeSection(value nbt.Compound, layout chunkLayout) (*Section, error) {
+func decodeSection(value nbt.Compound, layout chunkLayout, legacyJavaBlockCvt blockconv.Schema) (*Section, error) {
 	// 将存档调色板还原成完整方块状态，同时保留原条目供未修改状态写回。
 	y, ok := value["Y"].(int8)
 	if !ok {
@@ -319,8 +322,8 @@ func decodeSection(value nbt.Compound, layout chunkLayout) (*Section, error) {
 				props = maps.Clone(props)
 			}
 			if !legacy {
-				// 预置表只解释已知属性；未知方块和显式属性保持存档中的值。
-				defaults, _ := java_blocks.BlockProperties(name)
+				// 只用调用方提供的默认值补齐缺失属性，保留存档中的显式值。
+				defaults, _ := legacyJavaBlockCvt.BlockProperties(name)
 				for key, property := range defaults {
 					if _, exists := props[key]; !exists {
 						value, err := strconv.Unquote(property.Default)
