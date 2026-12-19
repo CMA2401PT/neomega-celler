@@ -39,7 +39,7 @@ func (s *RuntimeSection) ToSection(resolve func(uint32) (Block, bool)) (*Section
 	if s == nil {
 		return nil, fmt.Errorf("nil runtime section")
 	}
-	if resolve == nil {
+	if len(s.Layers) > 0 && resolve == nil {
 		return nil, fmt.Errorf("missing runtime block resolver")
 	}
 	out := &Section{Version: s.Version, Y: s.Y, Layers: make([]*Layer, len(s.Layers))}

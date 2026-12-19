@@ -10,13 +10,14 @@ import (
 	"sort"
 )
 
-// Directory is a writable world directory. Read-only worlds can use os.DirFS.
-// It tracks modified paths so Commit also synchronizes files whose handles closed.
+// Directory 表示本机可写世界目录；只读场景可直接使用 os.DirFS。
+// 它会记录已修改路径，确保 Commit 能同步已经关闭句柄的文件。
 type Directory struct {
 	root  string
 	dirty map[string]bool
 }
 
+// OpenDirectory 打开或创建本机可写世界目录后端。
 func OpenDirectory(root string) (*Directory, error) {
 	if err := os.MkdirAll(root, 0755); err != nil {
 		return nil, err

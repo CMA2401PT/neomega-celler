@@ -1,7 +1,8 @@
 package layer_storage
 
-import ()
+import "maps"
 
+// Map 以稀疏映射只保存非默认值位置，适合绝大多数位置为默认值的层。
 type Map[T comparable] struct {
 	DefaultValue T
 	Data         map[uint16]T
@@ -11,27 +12,19 @@ func (Map[T]) Make() *Map[T] {
 	return &Map[T]{}
 }
 
-func (s *Map[T]) posToIdx(pos Position) uint16 {
-	return (uint16(pos.X&0xf) << 8) | (uint16(pos.Z&0xf) << 4) | uint16(pos.Y&0xf)
-}
-
-func (s *Map[T]) idxToPos(i uint16) Position {
-	return At(i>>8&0xf, i&0xf, i>>4&0xf)
-}
-
 func (s *Map[T]) IterNonDefault(fn func(Position, T) (next bool)) {
 	if s.Data == nil {
 		return
 	}
 	for i, v := range s.Data {
-		if !fn(s.idxToPos(i), v) {
+		if !fn(indexToPos(int(i)), v) {
 			return
 		}
 	}
 }
 
 func (s *Map[T]) Get(pos Position) T {
-	if value, ok := s.Data[s.posToIdx(pos)]; ok {
+	if value, ok := s.Data[uint16(posToIndex(pos))]; ok {
 		return value
 	}
 	return s.DefaultValue
@@ -47,25 +40,25 @@ func (s *Map[T]) InitWithDefault(data T) {
 }
 
 func (s *Map[T]) Set(pos Position, b T) {
+	idx := uint16(posToIndex(pos))
 	if b == s.DefaultValue {
 		if s.Data != nil {
-			delete(s.Data, s.posToIdx(pos))
+			delete(s.Data, idx)
 		}
 		return
 	}
 	if s.Data == nil {
 		s.Data = map[uint16]T{}
 	}
-	s.Data[s.posToIdx(pos)] = b
+	s.Data[idx] = b
 }
 
 func (s *Map[T]) Same() (d T, allSame bool) {
-	if s.Data == nil || len(s.Data) == 0 {
+	if len(s.Data) == 0 {
 		return s.DefaultValue, true
 	}
-	// Missing entries still contain DefaultValue. A partial map with
-	// non-default entries therefore cannot describe a uniform layer.
-	if len(s.Data) < 4096 {
+	// 未写入的位置仍隐含 DefaultValue，因此不满 4096 项时只要存在非默认值即非均匀层。
+	if len(s.Data) < layerVolume {
 		for _, v := range s.Data {
 			if v != s.DefaultValue {
 				return d, false
@@ -91,38 +84,18 @@ func (s *Map[T]) CopyFrom(src Read[T]) {
 		s.InitWithDefault(placeHolderSrc.Default())
 		return
 	}
-	if paletteSrc, ok := src.(*Palette[T]); ok {
-		defaultV := paletteSrc.Default()
-		s.InitWithDefault(defaultV)
-		for p, v := range paletteSrc.IterNonDefault {
-			s.Data[s.posToIdx(p)] = v
-		}
-		return
-	}
 	if mapSrc, ok := src.(*Map[T]); ok {
-		defaultV := mapSrc.Default()
-		s.InitWithDefault(defaultV)
-		s.Data = make(map[uint16]T)
-		for p, v := range mapSrc.Data {
-			s.Data[p] = v
+		s.DefaultValue = mapSrc.Default()
+		if mapSrc.Data == nil {
+			s.Data = map[uint16]T{}
+		} else {
+			s.Data = maps.Clone(mapSrc.Data)
 		}
 		return
 	}
-	if plainSrc, ok := src.(*Plain[T]); ok {
-		defaultV := src.Default()
-		s.InitWithDefault(defaultV)
-		for p, v := range plainSrc.IterNonDefault {
-			s.Data[s.posToIdx(p)] = v
-		}
-		return
-	}
-	{
-		defaultV := src.Default()
-		s.InitWithDefault(defaultV)
-		for p, v := range src.IterNonDefault {
-			s.Set(p, v)
-		}
-		return
+	s.InitWithDefault(src.Default())
+	for p, v := range src.IterNonDefault {
+		s.Set(p, v)
 	}
 }
 

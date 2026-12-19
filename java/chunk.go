@@ -1,4 +1,3 @@
-// Package java reads and edits native Java world records.
 package java
 
 import (
@@ -16,8 +15,15 @@ import (
 	nbt "neomega-nbt/presets/v1"
 )
 
-// Chunk retains the complete root document. Section edits are applied explicitly
-// with SetSection; other fields remain available in NBT with their native types.
+const (
+	// 20w17a（DataVersion 2529）起调色板索引不再跨 64 位 long 边界。
+	dataVersionNonSpanning = 2529
+	sectionBlockCount      = 4096
+	sectionBiomeCount      = 64
+)
+
+// Chunk 保留完整的根 NBT 文档。对 section 的修改须通过 SetSection 显式写回；
+// 其余字段保留原有名称与 NBT 类型。
 type Chunk struct {
 	NBT                nbt.Document
 	LegacyJavaBlockCvt blockconv.Schema
@@ -45,7 +51,7 @@ func (c *Chunk) layout() (chunkLayout, error) {
 			sectionsKey:      "Sections",
 			blockEntitiesKey: "TileEntities",
 			legacy:           true,
-			dense:            version < 2529,
+			dense:            version < dataVersionNonSpanning,
 		}, nil
 	}
 	if _, exists := c.NBT.Value["Sections"]; exists {
@@ -289,7 +295,7 @@ func decodeSection(value nbt.Compound, layout chunkLayout, legacyJavaBlockCvt bl
 			}
 			ok = true
 		}
-		if !ok || len(entries) == 0 || len(entries) > 4096 {
+		if !ok || len(entries) == 0 || len(entries) > sectionBlockCount {
 			return nil, fmt.Errorf("invalid block palette")
 		}
 		palette := make([]ir.IRBlock, len(entries))
@@ -340,7 +346,7 @@ func decodeSection(value nbt.Compound, layout chunkLayout, legacyJavaBlockCvt bl
 			}
 			palette[i] = block
 		}
-		indices, err := unpack(states[dataKey], len(entries), 4096, 4, layout.dense)
+		indices, err := unpack(states[dataKey], len(entries), sectionBlockCount, 4, layout.dense)
 		if err != nil {
 			return nil, err
 		}
@@ -359,14 +365,14 @@ func decodeSection(value nbt.Compound, layout chunkLayout, legacyJavaBlockCvt bl
 			return nil, fmt.Errorf("biomes must be a compound")
 		}
 		palette, ok := biomes["palette"].([]string)
-		if !ok || len(palette) == 0 || len(palette) > 64 {
+		if !ok || len(palette) == 0 || len(palette) > sectionBiomeCount {
 			return nil, fmt.Errorf("invalid biome palette")
 		}
-		indices, err := unpack(biomes["data"], len(palette), 64, 1, false)
+		indices, err := unpack(biomes["data"], len(palette), sectionBiomeCount, 1, false)
 		if err != nil {
 			return nil, err
 		}
-		s.Biomes = new([64]string)
+		s.Biomes = new([sectionBiomeCount]string)
 		for i, index := range indices {
 			s.Biomes[i] = palette[index]
 		}
@@ -492,29 +498,37 @@ func (s *Section) encode(layout chunkLayout) (nbt.Compound, error) {
 	return value, nil
 }
 
-// Modern Java palettes pack whole indexes into 64-bit words, leaving padding.
+func packedWordCount(count, width int, dense bool) (wordCount, perWord int) {
+	perWord = 64 / width
+	if dense {
+		return (count*width + 63) / 64, perWord
+	}
+	return (count + perWord - 1) / perWord, perWord
+}
+
+func bitOffset(i, width, perWord int, dense bool) (word, shift int) {
+	if dense {
+		return i * width / 64, i * width % 64
+	}
+	return i / perWord, (i % perWord) * width
+}
+
+// unpack 按区块打包规则解包 64 位 long 数组中的调色板索引。
+// 连续位流（dense）允许索引横跨相邻 long；补齐格式跳过每个 long 的尾部空位。
 func unpack(data any, paletteSize, count, minBits int, dense bool) ([]int, error) {
-	// 连续位流的索引可能横跨两个 long；补齐格式则跳过每个 long 的尾部空位。
 	out := make([]int, count)
 	if paletteSize == 1 {
 		return out, nil
 	}
 	width := max(minBits, bits.Len(uint(paletteSize-1)))
-	perWord := 64 / width
-	wordCount := (count + perWord - 1) / perWord
-	if dense {
-		wordCount = (count*width + 63) / 64
-	}
+	wordCount, perWord := packedWordCount(count, width, dense)
 	words, ok := nbt.ArrayValues[int64](data)
 	if !ok || len(words) != wordCount {
 		return nil, fmt.Errorf("invalid palette data length")
 	}
 	mask := uint64(1<<width) - 1
 	for i := range out {
-		word, shift := i/perWord, (i%perWord)*width
-		if dense {
-			word, shift = i*width/64, i*width%64
-		}
+		word, shift := bitOffset(i, width, perWord, dense)
 		value := uint64(words[word]) >> shift
 		if dense && shift+width > 64 {
 			value |= uint64(words[word+1]) << (64 - shift)
@@ -526,26 +540,20 @@ func unpack(data any, paletteSize, count, minBits int, dense bool) ([]int, error
 	}
 	return out, nil
 }
+
+// pack 按目标区块的打包规则写回索引数组，旧版编辑不会悄悄切换为新版位布局。
 func pack(indices []int, paletteSize, minBits int, dense bool) ([]int64, error) {
-	// 按目标区块的打包规则写回，旧版编辑不能悄悄换成新版位布局。
 	if paletteSize < 1 {
 		return nil, fmt.Errorf("empty palette")
 	}
 	width := max(minBits, bits.Len(uint(paletteSize-1)))
-	perWord := 64 / width
-	wordCount := (len(indices) + perWord - 1) / perWord
-	if dense {
-		wordCount = (len(indices)*width + 63) / 64
-	}
+	wordCount, perWord := packedWordCount(len(indices), width, dense)
 	words := make([]int64, wordCount)
 	for i, index := range indices {
 		if index < 0 || index >= paletteSize {
 			return nil, fmt.Errorf("palette index out of range at %d", i)
 		}
-		word, shift := i/perWord, (i%perWord)*width
-		if dense {
-			word, shift = i*width/64, i*width%64
-		}
+		word, shift := bitOffset(i, width, perWord, dense)
 		words[word] |= int64(uint64(index) << shift)
 		if dense && shift+width > 64 {
 			words[word+1] |= int64(uint64(index) >> (64 - shift))

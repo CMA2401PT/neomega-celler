@@ -1,6 +1,7 @@
 package bedrock
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io/fs"
@@ -18,10 +19,14 @@ const (
 	TagBlockEntities  byte = 0x31
 	TagEntities       byte = 0x32
 	TagFinalizedState byte = 0x36
+
+	tagChunkMin   byte = 0x2b
+	tagChunkMax   byte = 0x41
+	tagChunkBlend byte = 0x76
 )
 
-// Chunk holds owned record bytes, indexed by the suffix after coordinates and
-// dimension. Decode individual records only when their contents are needed.
+// Chunk 按“坐标与维度之后的键后缀”保存区块原始记录字节。
+// 仅在调用方请求具体记录时才解码对应内容。
 type Chunk struct {
 	Pos       celler.ChunkPos
 	Dimension int32
@@ -85,7 +90,7 @@ func (c *Chunk) SetBlockEntities(documents []nbt.Document) error {
 	return nil
 }
 
-// ChunkPrefix encodes native little-endian coordinates and an optional dimension.
+// ChunkPrefix 将区块坐标与非零维度编码为原生小端前缀。
 func ChunkPrefix(pos celler.ChunkPos, dimension int32) []byte {
 	key := binary.LittleEndian.AppendUint32(nil, uint32(pos.X))
 	key = binary.LittleEndian.AppendUint32(key, uint32(pos.Z))
@@ -95,8 +100,17 @@ func ChunkPrefix(pos celler.ChunkPos, dimension int32) []byte {
 	return key
 }
 
-// ParseChunkKey recognizes native chunk tags, including unknown tags in the
-// reserved chunk tag range. Non-chunk database records remain accessible via DB.
+func chunkRecordKey(prefix []byte, pos celler.ChunkPos, dimension int32, suffix string) ([]byte, error) {
+	key := append(bytes.Clone(prefix), []byte(suffix)...)
+	p, d, s, ok := ParseChunkKey(key)
+	if !ok || p != pos || d != dimension || s != suffix {
+		return nil, fmt.Errorf("invalid chunk record suffix %x", suffix)
+	}
+	return key, nil
+}
+
+// ParseChunkKey 识别原生区块键标签（含保留区块标签范围中的未知标签）。
+// 非区块记录仍可通过 World.DB 直接访问。
 func ParseChunkKey(key []byte) (pos celler.ChunkPos, dimension int32, suffix string, ok bool) {
 	offset := 8
 	switch len(key) {
@@ -111,7 +125,7 @@ func ParseChunkKey(key []byte) (pos celler.ChunkPos, dimension int32, suffix str
 		return
 	}
 	tag := key[offset]
-	if !(tag >= 0x2b && tag <= 0x41 || tag == 0x76) {
+	if !(tag >= tagChunkMin && tag <= tagChunkMax || tag == tagChunkBlend) {
 		return
 	}
 	if len(key) == offset+2 && tag != TagSubChunk {

@@ -1,4 +1,3 @@
-// Package bedrock reads and edits native Bedrock world records.
 package bedrock
 
 import (
@@ -13,8 +12,10 @@ import (
 	nbt "neomega-nbt/presets/v1"
 )
 
-// Block retains both a tidy state and the version of that palette entry.
-// Versions belong to entries: a section may contain states from different versions.
+const sectionVolume = 4096
+
+// Block 同时保留规范化（tidy）后的方块状态与该调色板条目的版本号。
+// 版本号归属调色板条目本身，同一 section 内可以共存不同版本的方块状态。
 type Block struct {
 	State   ir.IRBlock
 	Version int32
@@ -150,12 +151,19 @@ func decodeLayer(r *bytes.Reader) (*Layer, error) {
 	l.Blocks.Fill(width, l.original[0])
 	l.Blocks.SetPalette(l.original)
 	l.Blocks.Data = words
-	for i := 0; i < 4096; i++ {
-		if l.Blocks.GetIndex(layer_storage.At(i>>8, i&15, i>>4&15)) >= int(count) {
-			return nil, fmt.Errorf("palette index out of range at %d", i)
-		}
+	if err := validatePaletteIndices(l.Blocks, int(count)); err != nil {
+		return nil, err
 	}
 	return l, nil
+}
+
+func validatePaletteIndices[T comparable](p *layer_storage.Palette[T], count int) error {
+	for i := 0; i < sectionVolume; i++ {
+		if p.GetIndex(layer_storage.At(i>>8, i&15, i>>4&15)) >= count {
+			return fmt.Errorf("palette index out of range at %d", i)
+		}
+	}
+	return nil
 }
 
 func (s *Section) Encode() ([]byte, error) {

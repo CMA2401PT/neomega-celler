@@ -1,3 +1,5 @@
+// Package java 负责 Java 版 Anvil 原生存档的读取、编辑与写入，涵盖维度目录、
+// 完整区块 NBT（兼容旧版 Level 与现代 sections/block_states/biomes）、实体及 gzip level.dat。
 package java
 
 import (
@@ -19,8 +21,12 @@ import (
 	nbt "neomega-nbt/presets/v1"
 )
 
-// Dimension is the world's relative directory for a dimension. Custom dimensions
-// use their native dimensions/<namespace>/<path> directory.
+const (
+	regionShift = 5
+	regionSize  = 1 << regionShift
+)
+
+// Dimension 表示世界目录内维度的相对路径。自定义维度使用 dimensions/<namespace>/<path>。
 type Dimension string
 
 const (
@@ -29,6 +35,7 @@ const (
 	End       Dimension = "DIM1"
 )
 
+// RegionKind 标识维度下的 MCA 容器子目录类别。
 type RegionKind string
 
 const (
@@ -37,16 +44,17 @@ const (
 	POI      RegionKind = "poi"
 )
 
+// Options 控制打开 Java 世界的方式。
 type Options struct {
 	// LegacyJavaBlockCvt 用于补齐现代 Java 调色板省略的属性；nil 表示按文件原样读取。
 	LegacyJavaBlockCvt blockconv.Schema
 	ReadOnly           bool
-	// MaxOpenRegions bounds file handles and cached headers. Zero selects 16.
+	// MaxOpenRegions 限制缓存的打开 region 文件句柄数；<= 0 时默认为 16。
 	MaxOpenRegions int
 }
 
-// World borrows Files. Close releases region handles; Commit flushes all regions
-// before committing the backend. The caller owns a borrowed PackFS container.
+// World 借用 Files。Close 释放 region 句柄；Commit 先 Flush 所有 region 再提交后端。
+// 若后端为借用的 PackFS 容器，其关闭与快照由调用方负责。
 type World struct {
 	Files   fs.FS
 	options Options
@@ -99,7 +107,7 @@ func (w *World) getRegion(dim Dimension, kind RegionKind, pos celler.ChunkPos, c
 	if err != nil {
 		return nil, err
 	}
-	rp := celler.ChunkPos{X: pos.X >> 5, Z: pos.Z >> 5}
+	rp := celler.ChunkPos{X: pos.X >> regionShift, Z: pos.Z >> regionShift}
 	name := path.Join(dir, region.Name(rp))
 	if r, ok := w.regions[name]; ok {
 		w.touch(name)
@@ -223,7 +231,7 @@ func (w *World) Scan(dim Dimension, kind RegionKind, fn func(celler.ChunkPos) er
 		if !ok {
 			continue
 		}
-		r, err := w.getRegion(dim, kind, celler.ChunkPos{X: rp.X * 32, Z: rp.Z * 32}, false)
+		r, err := w.getRegion(dim, kind, celler.ChunkPos{X: rp.X * regionSize, Z: rp.Z * regionSize}, false)
 		if err != nil {
 			return err
 		}

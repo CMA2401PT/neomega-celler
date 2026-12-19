@@ -8,20 +8,21 @@ import (
 	"celler/layer_storage"
 )
 
-// NetworkSection holds the block layers of a v8 or v9 network subchunk.
+const networkRepeatWidth = 0x7f
+
+// NetworkSection 保存 v8 或 v9 网络 subchunk 的方块层数据。
 type NetworkSection struct {
 	Version          byte
-	SubChunkIndex    int8 // Signed section Y in v9, zero in v8.
+	SubChunkIndex    int8 // v9 为有符号 section Y，v8 为 0。
 	HasSubChunkIndex bool
-	// Layers stores runtime IDs or block hashes in X-Z-Y order. A repeat
-	// marker shares the preceding palette and its packed indices.
+	// Layers 按 X-Z-Y 顺序保存运行时 ID 或方块哈希；重复标记共享前一层调色板与索引切片。
 	Layers []*layer_storage.Palette[uint32]
-	// Remaining aliases the input immediately after the last block layer.
+	// Remaining 指向输入中最后一个方块层之后的剩余字节（如方块实体 NBT）。
 	Remaining []byte
 }
 
-// DecodeNetworkSection reads the runtime palettes of one network subchunk.
-// The caller may decode trailing block entity NBT from Remaining.
+// DecodeNetworkSection 解码一个网络 subchunk 的运行时调色板；
+// 调用方可继续从 Remaining 解码尾部方块实体 NBT。
 func DecodeNetworkSection(data []byte) (*NetworkSection, error) {
 	r := bytes.NewReader(data)
 	version, err := r.ReadByte()
@@ -53,7 +54,7 @@ func DecodeNetworkSection(data []byte) (*NetworkSection, error) {
 			return nil, fmt.Errorf("layer %d: persistent NBT palette in network subchunk", i)
 		}
 		width := int(header >> 1)
-		if width == 0x7f {
+		if width == networkRepeatWidth {
 			if i == 0 {
 				return nil, fmt.Errorf("first block layer cannot repeat a previous layer")
 			}
@@ -93,24 +94,22 @@ func decodeNetworkLayer(r *bytes.Reader, width int) (*layer_storage.Palette[uint
 		if err != nil {
 			return nil, fmt.Errorf("palette entry %d: %w", i, err)
 		}
-		ids[i] = uint32(id) // Preserve all 32 bits of a block hash.
+		ids[i] = uint32(id) // 完整保留 32 位方块哈希。
 	}
 	p := new(layer_storage.Palette[uint32])
 	p.Fill(width, ids[0])
 	p.SetPalette(ids)
 	p.Data = words
-	// All bit patterns are valid when the palette fills the index space.
+	// 调色板填满索引空间时，所有位组合都合法。
 	if count < 1<<width {
-		for i := range 4096 {
-			if p.GetIndex(layer_storage.At(i>>8, i&15, i>>4&15)) >= int(count) {
-				return nil, fmt.Errorf("palette index out of range at %d", i)
-			}
+		if err := validatePaletteIndices(p, int(count)); err != nil {
+			return nil, err
 		}
 	}
 	return p, nil
 }
 
-// Network palette sizes and IDs are signed ZigZag varint32 values.
+// 网络调色板大小和条目 ID 使用有符号 ZigZag varint32 编码。
 func readNetworkVarint32(r *bytes.Reader) (int32, error) {
 	var u uint32
 	for shift := uint(0); ; shift += 7 {
@@ -128,32 +127,11 @@ func readNetworkVarint32(r *bytes.Reader) (int32, error) {
 	}
 }
 
-// ToSection resolves each palette entry to a versioned Bedrock block.
-// All output layers are independently editable. For v8, set the returned
-// section's Y from the enclosing chunk metadata when its position is needed.
+// ToSection 将每个网络调色板条目解析为带版本的持久 Bedrock 方块。
+// 返回的所有层相互独立、可安全修改；v8 若需高度信息请由调用方结合区块元数据设置 Y。
 func (s *NetworkSection) ToSection(resolve func(uint32) (Block, bool)) (*Section, error) {
-	out := &Section{Version: s.Version, Y: int32(s.SubChunkIndex), Layers: make([]*Layer, len(s.Layers))}
-	for i, src := range s.Layers {
-		if src == nil {
-			return nil, fmt.Errorf("layer %d: missing layer storage", i)
-		}
-		if resolve == nil {
-			return nil, fmt.Errorf("missing network block resolver")
-		}
-		blocks := make([]Block, src.LastPaletteIdx+1)
-		for j := range blocks {
-			id := src.Palette[j]
-			block, ok := resolve(id)
-			if !ok {
-				return nil, fmt.Errorf("layer %d palette entry %d: unknown network block ID %#x", i, j, id)
-			}
-			blocks[j] = block
-		}
-		p := new(layer_storage.Palette[Block])
-		p.Fill(int(src.Level), blocks[0])
-		p.SetPalette(blocks)
-		copy(p.Data, src.Data)
-		out.Layers[i] = &Layer{Blocks: p}
+	if s == nil {
+		return nil, fmt.Errorf("nil network section")
 	}
-	return out, nil
+	return s.ToRuntimeSection(int32(s.SubChunkIndex)).ToSection(resolve)
 }

@@ -1,3 +1,5 @@
+// Package bedrock 负责 Bedrock 原生存档的读取、编辑与写入，涵盖 LevelDB 区块记录、
+// 多层 persistent/runtime/network subchunk、生物群系、实体（digp/actorprefix）及 level.dat。
 package bedrock
 
 import (
@@ -19,10 +21,13 @@ import (
 	nbt "neomega-nbt/presets/v1"
 )
 
+const levelHeaderSize = 8
+
+// Options 控制打开 Bedrock 世界目录的模式。
 type Options struct{ ReadOnly bool }
 
-// World owns its filesystem LevelDB engine. DB exposes native batches,
-// snapshots and non-chunk records; Files contains level.dat and auxiliary files.
+// World 拥有本机 LevelDB 引擎实例。DB 暴露原生 batch、快照与非区块记录；
+// Files 指向包含 level.dat 及辅助文件的世界目录视图。
 type World struct {
 	DB        *leveldb.DB
 	Files     fs.FS
@@ -79,76 +84,8 @@ func (w *World) ReadChunk(dimension int32, pos celler.ChunkPos) (*Chunk, error) 
 	return c, nil
 }
 
-// WriteChunk atomically replaces this chunk's recognized record set, preserving
-// all other database keys. WriteOptions.Sync selects per-batch durability.
-// ReadChunkActors 读取一个柱子的实体。Bedrock 用 digp 记录保存每柱的实体 id，
-// 每个 id 对应一条 actorprefix 记录；缺失的 actor 记录直接跳过。
-func (w *World) ReadChunkActors(dimension int32, pos celler.ChunkPos) ([]nbt.Document, error) {
-	if w.closed {
-		return nil, fs.ErrClosed
-	}
-	key := append([]byte("digp"), ChunkPrefix(pos, dimension)...)
-	data, err := w.DB.Get(key, nil)
-	if errors.Is(err, leveldb.ErrNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if len(data)%8 != 0 {
-		return nil, fmt.Errorf("digp record length %d is not a multiple of 8", len(data))
-	}
-	documents := make([]nbt.Document, 0, len(data)/8)
-	for offset := 0; offset < len(data); offset += 8 {
-		actorKey := append([]byte("actorprefix"), data[offset:offset+8]...)
-		value, err := w.DB.Get(actorKey, nil)
-		if errors.Is(err, leveldb.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		document, err := nbt.DecodeDocument(value, nbt.EncodingLittleEndian)
-		if err != nil {
-			// 单条实体损坏不应让整柱读取失败。
-			continue
-		}
-		documents = append(documents, document)
-	}
-	return documents, nil
-}
-
-// Actor 是一条待写入的 Bedrock 实体记录。ID 是 digp 里的 8 字节实体键。
-type Actor struct {
-	ID  [8]byte
-	NBT nbt.Document
-}
-
-// WriteChunkActors 写入一个柱子的 digp 索引和每条 actorprefix 记录。
-// actors 为空时删除该柱的 digp 记录。
-func (w *World) WriteChunkActors(dimension int32, pos celler.ChunkPos, actors []Actor) error {
-	if w.closed {
-		return fs.ErrClosed
-	}
-	digp := append([]byte("digp"), ChunkPrefix(pos, dimension)...)
-	ids := make([]byte, 0, len(actors)*8)
-	for _, actor := range actors {
-		data, err := nbt.EncodeDocument(actor.NBT, nbt.EncodingLittleEndian)
-		if err != nil {
-			return err
-		}
-		key := append([]byte("actorprefix"), actor.ID[:]...)
-		if err := w.DB.Put(key, data, nil); err != nil {
-			return err
-		}
-		ids = append(ids, actor.ID[:]...)
-	}
-	if len(ids) == 0 {
-		return w.DB.Delete(digp, nil)
-	}
-	return w.DB.Put(digp, ids, nil)
-}
-
+// WriteChunk 在单个 LevelDB batch 中原子替换该区块已识别的记录集合，
+// 其他数据库键保持不变。WriteOptions.Sync 控制单批持久化策略。
 func (w *World) WriteChunk(c *Chunk, options *opt.WriteOptions) error {
 	if w.closed {
 		return fs.ErrClosed
@@ -159,10 +96,9 @@ func (w *World) WriteChunk(c *Chunk, options *opt.WriteOptions) error {
 	prefix := ChunkPrefix(c.Pos, c.Dimension)
 	batch := new(leveldb.Batch)
 	for suffix, value := range c.Records {
-		key := append(bytes.Clone(prefix), []byte(suffix)...)
-		p, d, s, ok := ParseChunkKey(key)
-		if !ok || p != c.Pos || d != c.Dimension || s != suffix {
-			return fmt.Errorf("invalid chunk record suffix %x", suffix)
+		key, err := chunkRecordKey(prefix, c.Pos, c.Dimension, suffix)
+		if err != nil {
+			return err
 		}
 		batch.Put(key, value)
 	}
@@ -255,10 +191,10 @@ func (w *World) ReadLevel() (Level, error) {
 	if err != nil {
 		return Level{}, err
 	}
-	if len(data) < 8 || uint64(binary.LittleEndian.Uint32(data[4:])) != uint64(len(data)-8) {
+	if len(data) < levelHeaderSize || uint64(binary.LittleEndian.Uint32(data[4:])) != uint64(len(data)-levelHeaderSize) {
 		return Level{}, fmt.Errorf("invalid level.dat length")
 	}
-	doc, err := nbt.DecodeDocument(data[8:], nbt.EncodingLittleEndian)
+	doc, err := nbt.DecodeDocument(data[levelHeaderSize:], nbt.EncodingLittleEndian)
 	return Level{Version: binary.LittleEndian.Uint32(data), NBT: doc}, err
 }
 func (w *World) WriteLevel(level Level) error {

@@ -1,5 +1,5 @@
-// Package region reads and edits Java region containers and their external
-// chunk files. Records contain compressed bytes, independent of NBT schemas.
+// Package region 读取与编辑 Java MCA region 容器及外置 MCC 区块文件。
+// 记录载荷保存为压缩字节，与具体 NBT 模式解耦。
 package region
 
 import (
@@ -15,16 +15,25 @@ import (
 	"celler/storage"
 )
 
-const sectorSize = 4096
+const (
+	sectorSize          = 4096
+	regionHeaderSectors = 2
+	regionSlots         = 1024
+	regionEdge          = 32
+	externalFlag        = 0x80
+	compressionMask     = 0x7f
+	maxInlineSectors    = 255
+	maxSectorAddress    = 0xffffff
+)
 
-// Record owns its compressed payload. Timestamp is the region header's Unix time.
+// Record 持有独立的压缩载荷；Timestamp 为 region 头表记录的 Unix 时间戳。
 type Record struct {
 	Compression byte
 	Data        []byte
 	Timestamp   uint32
 }
 
-// Region has a single owner. Flush writes its header; the backend owns durability.
+// Region 归单个调用方独占。Flush 写入头表；持久化时机由所属后端的 Commit 控制。
 type Region struct {
 	fsys            fs.FS
 	writer          storage.Writer
@@ -33,8 +42,8 @@ type Region struct {
 	write           storage.File
 	dir             string
 	pos             celler.ChunkPos
-	locations       [1024]uint32
-	timestamps      [1024]uint32
+	locations       [regionSlots]uint32
+	timestamps      [regionSlots]uint32
 	used            []bool
 	retired         []uint32
 	externalDeletes map[string]bool
@@ -83,15 +92,15 @@ func Open(fsys fs.FS, directory string, pos celler.ChunkPos, writable bool) (*Re
 	}
 	size := info.Size()
 	if size == 0 && writable {
-		if err = writeAt(r.write, make([]byte, 2*sectorSize), 0); err != nil {
+		if err = writeAt(r.write, make([]byte, regionHeaderSectors*sectorSize), 0); err != nil {
 			return fail(err)
 		}
-		size = 2 * sectorSize
+		size = regionHeaderSectors * sectorSize
 	}
-	if size < 2*sectorSize {
+	if size < regionHeaderSectors*sectorSize {
 		return fail(fmt.Errorf("truncated region header"))
 	}
-	var header [2 * sectorSize]byte
+	var header [regionHeaderSectors * sectorSize]byte
 	if _, err = r.read.ReadAt(header[:], 0); err != nil {
 		return fail(err)
 	}
@@ -125,7 +134,7 @@ func (r *Region) slot(pos celler.ChunkPos) (int, error) {
 	if pos.X>>5 != r.pos.X || pos.Z>>5 != r.pos.Z {
 		return 0, fmt.Errorf("chunk %v outside region %v", pos, r.pos)
 	}
-	return int(pos.X&31) + int(pos.Z&31)*32, nil
+	return int(pos.X&31) + int(pos.Z&31)*regionEdge, nil
 }
 func (r *Region) external(pos celler.ChunkPos) string {
 	return path.Join(r.dir, fmt.Sprintf("c.%d.%d.mcc", pos.X, pos.Z))
@@ -148,8 +157,8 @@ func (r *Region) Read(pos celler.ChunkPos) (Record, error) {
 	if length < 1 || uint64(length)+4 > uint64(loc&255)*sectorSize {
 		return Record{}, fmt.Errorf("invalid chunk record length %d", length)
 	}
-	record := Record{Compression: head[4] & 127, Timestamp: r.timestamps[i]}
-	if head[4]&128 != 0 {
+	record := Record{Compression: head[4] & compressionMask, Timestamp: r.timestamps[i]}
+	if head[4]&externalFlag != 0 {
 		if length != 1 {
 			return Record{}, fmt.Errorf("invalid external chunk stub")
 		}
@@ -164,8 +173,8 @@ func (r *Region) Read(pos celler.ChunkPos) (Record, error) {
 }
 
 func (r *Region) allocate(count int) int {
-	start, run := 2, 0
-	for i := 2; i < len(r.used); i++ {
+	start, run := regionHeaderSectors, 0
+	for i := regionHeaderSectors; i < len(r.used); i++ {
 		if r.used[i] {
 			start = i + 1
 			run = 0
@@ -183,8 +192,8 @@ func (r *Region) allocate(count int) int {
 	return start
 }
 
-// Write stages an already-compressed record. Large records use .mcc files.
-// Compression may run before this call, independently of the file owner.
+// Write 写入已压缩的记录；超过内联上限的大记录使用外置 .mcc 文件。
+// 压缩可在调用本方法前独立并行完成。
 func (r *Region) Write(pos celler.ChunkPos, record Record) error {
 	i, err := r.slot(pos)
 	if err != nil {
@@ -193,31 +202,30 @@ func (r *Region) Write(pos celler.ChunkPos, record Record) error {
 	if r.write == nil {
 		return fs.ErrPermission
 	}
-	if record.Compression == 0 || record.Compression >= 128 {
+	if record.Compression == 0 || record.Compression >= externalFlag {
 		return fmt.Errorf("invalid compression ID %d", record.Compression)
 	}
 	count := (len(record.Data) + 5 + sectorSize - 1) / sectorSize
-	external := count > 255
+	external := count > maxInlineSectors
 	if external {
 		count = 1
 	}
 	start := r.allocate(count)
-	if start > 0xffffff {
+	if start > maxSectorAddress {
 		return fmt.Errorf("region sector address exhausted")
 	}
 	data := make([]byte, count*sectorSize)
 	data[4] = record.Compression
 	extName := r.external(pos)
 	if external {
-		// Replacement happens through a separate file so an unsuccessful write
-		// cannot truncate the previous external payload.
+		// 先写入临时文件再重命名，避免失败时截断旧的外置载荷。
 		if err = storage.WriteFile(r.writer, extName+".tmp", record.Data); err != nil {
 			return err
 		}
 		if err = r.writer.Rename(extName+".tmp", extName); err != nil {
 			return err
 		}
-		data[4] |= 128
+		data[4] |= externalFlag
 		binary.BigEndian.PutUint32(data, 1)
 	} else {
 		binary.BigEndian.PutUint32(data, uint32(len(record.Data)+1))
@@ -262,7 +270,7 @@ func (r *Region) Delete(pos celler.ChunkPos) error {
 	return nil
 }
 
-// Scan visits only occupied slots, in Z-X order.
+// Scan 按 Z-X 顺序遍历已占用的槽位。
 func (r *Region) Scan(fn func(celler.ChunkPos) error) error {
 	if r.closed {
 		return fs.ErrClosed
@@ -271,7 +279,7 @@ func (r *Region) Scan(fn func(celler.ChunkPos) error) error {
 		if loc == 0 {
 			continue
 		}
-		p := celler.ChunkPos{X: r.pos.X*32 + int32(i&31), Z: r.pos.Z*32 + int32(i>>5)}
+		p := celler.ChunkPos{X: r.pos.X*regionEdge + int32(i&31), Z: r.pos.Z*regionEdge + int32(i>>5)}
 		if err := fn(p); err != nil {
 			return err
 		}

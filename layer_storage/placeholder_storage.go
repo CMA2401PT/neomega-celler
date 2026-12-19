@@ -35,6 +35,6 @@ func (s *PlaceHolder[T]) Same() (d T, allSame bool) {
 	return s.value, true
 }
 
-func (s *PlaceHolder[B]) CopyFrom(src Read[B]) {
+func (s *PlaceHolder[T]) CopyFrom(src Read[T]) {
 	s.value = src.Default()
 }

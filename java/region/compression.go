@@ -69,20 +69,28 @@ func Compress(data []byte, timestamp uint32) (Record, error) {
 	return Record{Compression: Zlib, Data: bytes.Clone(buffer.Bytes()), Timestamp: timestamp}, nil
 }
 
-// Java uses the LZ4Block stream framing, rather than the LZ4 frame format.
+const (
+	lz4BlockMagic       = "LZ4Block"
+	lz4HeaderSize       = 21
+	lz4MethodMask       = 0xf0
+	lz4MethodRaw        = 0x10
+	lz4MethodCompressed = 0x20
+)
+
+// Java 使用 LZ4Block 流式分帧格式，而非标准 LZ4 frame 格式。
 func decodeLZ4(data []byte) ([]byte, error) {
 	var out []byte
 	for {
-		if len(data) < 21 {
+		if len(data) < lz4HeaderSize {
 			return nil, io.ErrUnexpectedEOF
 		}
-		if string(data[:8]) != "LZ4Block" {
+		if string(data[:len(lz4BlockMagic)]) != lz4BlockMagic {
 			return nil, fmt.Errorf("invalid LZ4Block magic")
 		}
 		token := data[8]
 		packed := int(binary.LittleEndian.Uint32(data[9:]))
 		size := int(binary.LittleEndian.Uint32(data[13:]))
-		data = data[21:]
+		data = data[lz4HeaderSize:]
 		if packed == 0 && size == 0 {
 			if len(data) != 0 {
 				return nil, fmt.Errorf("trailing LZ4 data")
@@ -94,13 +102,13 @@ func decodeLZ4(data []byte) ([]byte, error) {
 		}
 		block := data[:packed]
 		data = data[packed:]
-		switch token & 0xf0 {
-		case 0x10:
+		switch token & lz4MethodMask {
+		case lz4MethodRaw:
 			if packed != size {
 				return nil, fmt.Errorf("invalid raw LZ4 block")
 			}
 			out = append(out, block...)
-		case 0x20:
+		case lz4MethodCompressed:
 			decoded := make([]byte, size)
 			n, err := lz4.UncompressBlock(block, decoded)
 			if err != nil {

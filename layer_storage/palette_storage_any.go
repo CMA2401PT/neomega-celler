@@ -28,11 +28,9 @@ func ConvertPalette[SRC, DST comparable](
 		LastVisitPaletteValue: cvt(src.LastVisitPaletteValue),
 	}
 	dst.Palette = make([]DST, len(src.Palette))
-	for i, v := range src.Palette {
-		dst.Palette[i] = cvt(v)
-		if i > int(src.LastPaletteIdx) {
-			break
-		}
+	limit := min(int(src.LastPaletteIdx)+1, len(src.Palette))
+	for i := 0; i < limit; i++ {
+		dst.Palette[i] = cvt(src.Palette[i])
 	}
 	return dst
 }
@@ -269,5 +267,5 @@ func MakePaletteStorage[T comparable](defaultV T) *Palette[T] {
 	return storage
 }
 
-// GetIndex returns the local palette index at pos.
-func (s *Palette[T]) GetIndex(pos Position) int { return s.getPaletteIndexByBlockIdx(s.posToIdx(pos)) }
+// GetIndex 返回 pos 处的局部调色板索引。
+func (s *Palette[T]) GetIndex(pos Position) int { return s.getPaletteIndexByBlockIdx(posToIndex(pos)) }

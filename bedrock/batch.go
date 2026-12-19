@@ -1,15 +1,12 @@
 package bedrock
 
 import (
-	"bytes"
-	"fmt"
 	"io/fs"
 
 	"celler"
 	"github.com/df-mc/goleveldb/leveldb"
 	"github.com/df-mc/goleveldb/leveldb/opt"
 	"github.com/df-mc/goleveldb/leveldb/util"
-	nbt "neomega-nbt/presets/v1"
 )
 
 // EncodedChunk 独立持有一根柱子的原生键值记录，可从计算任务交给数据库写入者。
@@ -30,28 +27,15 @@ func EncodeChunk(chunk *Chunk, actors []Actor) (*EncodedChunk, error) {
 	encoded := &EncodedChunk{Pos: chunk.Pos, Dimension: chunk.Dimension}
 	prefix := ChunkPrefix(chunk.Pos, chunk.Dimension)
 	for suffix, value := range chunk.Records {
-		key := append(bytes.Clone(prefix), []byte(suffix)...)
-		pos, dimension, parsed, ok := ParseChunkKey(key)
-		if !ok || pos != chunk.Pos || dimension != chunk.Dimension || parsed != suffix {
-			return nil, fmt.Errorf("invalid chunk record suffix %x", suffix)
+		key, err := chunkRecordKey(prefix, chunk.Pos, chunk.Dimension, suffix)
+		if err != nil {
+			return nil, err
 		}
 		encoded.data.Put(key, value)
 	}
 	if actors != nil {
-		ids := make([]byte, 0, len(actors)*8)
-		for _, actor := range actors {
-			data, err := nbt.EncodeDocument(actor.NBT, nbt.EncodingLittleEndian)
-			if err != nil {
-				return nil, err
-			}
-			encoded.data.Put(append([]byte("actorprefix"), actor.ID[:]...), data)
-			ids = append(ids, actor.ID[:]...)
-		}
-		key := append([]byte("digp"), prefix...)
-		if len(ids) == 0 {
-			encoded.data.Delete(key)
-		} else {
-			encoded.data.Put(key, ids)
+		if err := appendActorBatch(&encoded.data, prefix, actors); err != nil {
+			return nil, err
 		}
 	}
 	return encoded, nil

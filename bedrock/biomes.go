@@ -9,23 +9,29 @@ import (
 	"celler/layer_storage"
 )
 
-// BiomeSection retains one native 16³ numeric palette. Nil Values repeats the
-// preceding section. Runtime records the low palette-header bit as stored.
+const (
+	heightmapEntries   = 256
+	heightmapBytes     = heightmapEntries * 2
+	data2DLength       = heightmapBytes + heightmapEntries
+	biomeInheritHeader = 0xff
+)
+
+// BiomeSection 保存单个 16³ 原生数值生物群系调色板；Values 为 nil 表示沿用上一 section。
+// Runtime 记录磁盘上调色板头部的最低位。
 type BiomeSection struct {
 	Values  *layer_storage.Palette[int32]
 	Runtime bool
 }
 
-// Biomes3D stores the Data3D record in its native order. The first section's Y
-// comes from the dimension's height definition, not from the record itself.
+// Biomes3D 按原生顺序保存 Data3D 记录；首个 section 的 Y 由维度高度定义决定，不在记录中存储。
 type Biomes3D struct {
-	Heights  [256]int16
+	Heights  [heightmapEntries]int16
 	Sections []BiomeSection
 }
 
 type Biomes2D struct {
-	Heights [256]int16
-	Values  [256]byte
+	Heights [heightmapEntries]int16
+	Values  [heightmapEntries]byte
 }
 
 func (c *Chunk) Biomes2D() (Biomes2D, error) {
@@ -33,14 +39,14 @@ func (c *Chunk) Biomes2D() (Biomes2D, error) {
 	if !ok {
 		return Biomes2D{}, fs.ErrNotExist
 	}
-	if len(data) != 768 {
+	if len(data) != data2DLength {
 		return Biomes2D{}, fmt.Errorf("invalid Data2D length")
 	}
 	var out Biomes2D
-	if err := binary.Read(bytes.NewReader(data[:512]), binary.LittleEndian, &out.Heights); err != nil {
+	if err := binary.Read(bytes.NewReader(data[:heightmapBytes]), binary.LittleEndian, &out.Heights); err != nil {
 		return Biomes2D{}, err
 	}
-	copy(out.Values[:], data[512:])
+	copy(out.Values[:], data[heightmapBytes:])
 	return out, nil
 }
 func (c *Chunk) SetBiomes2D(b Biomes2D) {
@@ -64,7 +70,7 @@ func (c *Chunk) Biomes3D() (*Biomes3D, error) {
 	}
 	for r.Len() > 0 {
 		header, _ := r.ReadByte()
-		if header == 255 {
+		if header == biomeInheritHeader {
 			if len(out.Sections) == 0 {
 				return nil, fmt.Errorf("first biome section cannot inherit")
 			}
@@ -93,10 +99,8 @@ func (c *Chunk) Biomes3D() (*Biomes3D, error) {
 		palette.Fill(width, values[0])
 		palette.SetPalette(values)
 		palette.Data = words
-		for i := 0; i < 4096; i++ {
-			if palette.GetIndex(layer_storage.At(i>>8, i&15, i>>4&15)) >= int(count) {
-				return nil, fmt.Errorf("biome palette index out of range")
-			}
+		if err := validatePaletteIndices(palette, int(count)); err != nil {
+			return nil, fmt.Errorf("biome %w", err)
 		}
 		out.Sections = append(out.Sections, BiomeSection{Values: palette, Runtime: header&1 != 0})
 	}
@@ -110,7 +114,7 @@ func (c *Chunk) SetBiomes3D(b *Biomes3D) error {
 			if i == 0 {
 				return fmt.Errorf("first biome section cannot inherit")
 			}
-			out.WriteByte(255)
+			out.WriteByte(biomeInheritHeader)
 			continue
 		}
 		palette := section.Values.GetUsedPalette()

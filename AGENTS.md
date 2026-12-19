@@ -1,31 +1,61 @@
 # 维护 neomega-celler
 
-本模块负责 Minecraft 原生存档的读取、编辑和写入，Go 模块路径为 `celler`。它保留原始记录及未解释的 NBT 字段，消费者的 API、格式范围与持久化规则见 [README.md](README.md)。工作区与依赖声明遵循 [根 AGENTS.md](../AGENTS.md)。
+本模块负责 Minecraft Bedrock 与 Java 原生存档的读取、编辑与写入，Go 模块路径为 `celler`。面向消费者的 API 与示例见 [README.md](README.md)，格式细节分别见 [bedrock/README.md](bedrock/README.md) 与 [java/README.md](java/README.md)。
 
-Bedrock 以 LevelDB 区块记录为原始单位，Java 以完整区块 NBT 为原始单位。只有调用者请求 section 时才解释方块层；修改层后必须经 `SetSection` 回到区块，再由世界句柄保存。
+## 包职责与单向依赖规则
 
-## 结构与边界
+- `celler`：共享坐标类型 `ChunkPos`、`BlockPos`，不依赖任何子包或外部库。
+- `layer_storage`：独立的 16³ 内存层存储（`Palette`、`Plain`、`Map`、`PlaceHolder`），仅依赖标准库，不得依赖 `bedrock`、`java` 或 `storage`。
+- `storage`：世界文件后端抽象（`File`、`Writer`、`Directory`、`Pack`），不得依赖 `bedrock` 或 `java`。
+- `bedrock/leveldb`：仅封装 `goleveldb` 的 Bedrock 打开参数。
+- `bedrock`：管理原生 LevelDB 区块记录、subchunk、生物群系、实体与 `level.dat`，不得依赖 `java`。
+- `bedrock/mcworld`：基于 zip 的只读 LevelDB 存储适配，通过 `bedrock.NewReadOnly` 暴露 `*bedrock.World`。
+- `java/region`：管理 MCA 槽位、扇区分配、压缩格式与外置 MCC 文件，与 NBT schema 解耦。
+- `java`：管理完整区块 NBT、维度目录、实体与 gzip `level.dat`，不得依赖 `bedrock`。
 
-`bedrock` 管理原生区块记录、section 和世界元数据，`bedrock/leveldb` 配置数据库引擎。`java` 管理区块 NBT 与维度，`java/region` 处理 MCA 扇区、压缩与外置 MCC。`storage` 将世界文件访问接到目录或 PackFS，`layer_storage` 独立保存 16³ 个可比较值。`bedrock/mcworld` 只读访问 zip 中的原生基岩世界。没有 chunk/subchunk 索引的结构文件由 converter-core 的 `structure` 解析并写成原生存档。
+模块只负责原生存档读写与忠实保留，不引入跨版本方块转换规则、邻接修复或渲染逻辑。
 
-模块依赖方块 IR、NBT 与 PackFS 基础库，不引入转换规则、邻接修复或渲染职责。方块版本属于 Bedrock 调色板条目，不能挪为 section 统一版本。
+## 核心格式不变量
 
-## 变更约束
+### `layer_storage`
 
-保留未修改记录和未知 NBT 字段；不要为了方便读取而重建整份区块文档。层坐标布局是 X-Z-Y，Y 最快变化，磁盘编解码负责布局换算。Java 生物群系单独采用 Y-Z-X 的 4³ 采样。
+- 层内局部坐标通过 `At(x, y, z)` 对 X/Y/Z 取 `& 15`，确保负数绝对坐标正确回绕。
+- 平铺索引顺序固定为 X-Z-Y：`(x << 8) | (z << 4) | y`，即 Y 变化最快；所有实现复用 `posToIndex` 与 `indexToPos`。
+- `ConvertPalette` 仅转换 `0..LastPaletteIdx` 已使用条目，且独立复制 `Data` 切片。
+- `Map.Same` 必须把未写入键视为 `DefaultValue`，不可仅凭 `len(Data)` 判断均匀性。
 
-不存在的区块或 section 用 `fs.ErrNotExist` 表达，损坏和不支持的格式返回错误，全空气层仍是有效数据。不要以默认空气隐藏解码失败。
+### Bedrock LevelDB 与 subchunk
 
-Java 世界借用文件后端，关闭 world 后才能关闭 PackFS。修改刷新、提交和快照逻辑时，保持 README 描述的持久化顺序。world 及文件后端由同一 goroutine 使用；并行计算应接收独占区块数据。
+- 区块键格式为小端 `X(4) + Z(4) + [Dimension(4, 仅非零)] + Tag(1) + [SubChunkY(1, 仅 TagSubChunk)]`。`ParseChunkKey` 识别 `0x2b..0x41` 及 `0x76`，非区块记录通过 `World.DB` 保留原样。
+- 区块记录写入（`WriteChunk`、`EncodeChunk`）必须复用 `chunkRecordKey` 反解校验后缀，防止误写破坏键空间。
+- 方块版本属于调色板条目本身（`bedrock.Block.Version`），禁止挪为 section 统一版本。
+- persistent subchunk 支持版本 1、8、9；版本 9 额外校验载荷内 Y 与数据库键 Y 一致。
+- 实体索引键为 `digp` + `ChunkPrefix`，每 8 字节对应一条 `actorprefix` 记录；写入实体必须通过 `leveldb.Batch` 原子提交，并检查 `readOnly`。
+- `Data3D` 首个生物群系 section 的 Y 由维度高度定义决定，记录本身不携带它；`0xff` 表示沿用上一 section，且首项不可沿用。
 
-## 验收与示例
+### Java Anvil 与 NBT
 
-从工作区根目录执行：
+- 保留未修改的区块记录与未知 NBT 字段，不得为方便读取而重建整份区块文档。
+- 若存在 `Level` 复合标签则按旧版布局（`Sections`、`TileEntities`、`Palette`/`BlockStates`）读写；`DataVersion < 2529` 时调色板索引为可跨 long 的连续位流，`>= 2529` 时每个索引独占同一 long 内的位段，剩余位留空。
+- 旧版单一调色板仍写出完整索引数组；现代 `block_states` 单一调色板省略 `data`。
+- 1.13 之前的数字 ID（`Blocks`/`Data`/`Add`）读取 section 时明确报错，不得以默认空气掩盖。
+- Java 生物群系固定为 4×4×4（64 项）数组，顺序为 Y-Z-X。
+- 独立实体记录（`entities` 目录）存在时优先于地形区块中的 `Level.Entities`。
+
+## 所有权与持久化约束
+
+- 不存在的区块或 section 返回 `fs.ErrNotExist`；全空气层是有效数据。
+- Java `World` 借用文件后端，关闭顺序必须为先 `world.Close()`、再关闭 `PackFS`。
+- `World.Commit()` 必须先 `Flush` 所有 region，再提交后端。创建 PackFS 快照前须先 `Flush`；恢复快照前关闭句柄，恢复后重新打开。
+- 同一个 `World` 及其文件后端由单个 goroutine 使用；并行计算仅处理独占数据。
+
+## 强制验证命令
+
+每次修改完成后在仓库根目录执行：
 
 ```sh
-./check.sh neomega-celler
+GOWORK=off go test -count=1 -race ./...
+GOWORK=off go vet ./...
 ```
 
-测试自行建立临时存档，覆盖多层与条目版本、未知 NBT 保留、负坐标、MCC 内外切换、PackFS 快照及导出目录后重新读取。修改编解码或持久化时，应在对应测试中验证原始字段和保存后重新读取的结果。
-
-`examples/inspect-bedrock` 与 `examples/inspect-java` 是只读已有存档的线性示例。按 README 中的命令提供实际路径与存在的区块。示例修改后须复读中文注释，检查维度、坐标、所有权和关闭顺序是否自足，再实际运行。
+修改编解码或持久化逻辑时，须在对应测试中验证未知字段保留、负坐标、多层与条目版本、MCC 内外切换以及重读一致性。示例修改后检查 `examples/inspect-bedrock` 与 `examples/inspect-java` 的中文注释与句柄关闭顺序。

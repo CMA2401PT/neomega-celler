@@ -1,5 +1,5 @@
-// Package storage supplies file backends for native world files. Each backend
-// and its handles belong to one caller; concurrent computation happens outside it.
+// Package storage 为原生存档文件提供文件后端抽象。每个后端及其句柄归单个调用方使用；
+// 并发计算应在后端之外完成。
 package storage
 
 import (
@@ -8,8 +8,7 @@ import (
 	"os"
 )
 
-// File supports sector-based random access. Closing a file releases its handle;
-// Commit on the owning backend determines when changes are durable.
+// File 支持按扇区随机读写。Close 释放句柄；修改何时持久化由所属后端的 Commit 决定。
 type File interface {
 	fs.File
 	io.ReaderAt
@@ -18,8 +17,8 @@ type File interface {
 	Truncate(int64) error
 }
 
-// Writer extends an fs.FS with the operations needed by world and region files.
-// Read-only callers may supply an ordinary fs.FS instead.
+// Writer 在 fs.FS 基础上扩展世界与 region 文件所需的写操作。
+// 只读调用方可直接传入普通 fs.FS。
 type Writer interface {
 	fs.FS
 	OpenFile(name string, flag int) (File, error)
@@ -29,7 +28,7 @@ type Writer interface {
 	Commit() error
 }
 
-// WriteFile stages one file. Durability is controlled by the backend's Commit.
+// WriteFile 将数据写入单个文件；持久化时机由后端的 Commit 控制。
 func WriteFile(dst Writer, name string, data []byte) error {
 	f, err := dst.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
